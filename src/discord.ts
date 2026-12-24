@@ -96,6 +96,7 @@ export class Discord {
         continue;
       }
 
+      if (limit && Date.now() + 7000 >= limit.expires) throw new BatchPaused();
       this.requestsLeft--;
       let res: Response;
       try {
@@ -114,9 +115,7 @@ export class Discord {
         : await res
             .json<{ code?: number; retry_after?: number; global?: boolean }>()
             .catch(() => undefined);
-      const retry = route
-        ? await recordLimit(this.env.DB, route, limit?.bucket ?? null, res, error)
-        : 0;
+      const retry = route && limit ? await recordLimit(this.env.DB, route, limit, res, error) : 0;
       if (res.status === 429 && route && attempt++ < 2) continue;
       if (!res.ok) throw new DiscordError(res.status, error?.code, retry);
       return (res.status === 204 ? undefined : await res.json()) as T;

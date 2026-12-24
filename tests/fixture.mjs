@@ -77,7 +77,7 @@ async function fixture(t, intercept = () => undefined) {
           return json({});
         }
         assert.equal(req.headers.get("Authorization"), "Bot fake");
-        const override = intercept(call);
+        const override = await intercept(call);
         if (override?.status)
           return MockResponse.json(override.body ?? {}, {
             status: override.status,

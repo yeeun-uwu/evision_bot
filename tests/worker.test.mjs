@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseNames } from "../src/teams.ts";
@@ -225,8 +226,10 @@ test("20팀 생성은 최초 실행과 Cron 두 번에 완료하고 실행별 �
   );
   // Cron을 실제 1분 간격보다 빠르게 호출해도 1초 안에 51번째 요청을 보내지 않는다.
   const botCalls = f.calls.filter((c) => !c.path.startsWith("/webhooks/"));
-  for (let i = 50; i < botCalls.length; i++)
-    assert.ok(botCalls[i].at - botCalls[i - 50].at >= 1000);
+  for (let i = 50; i < botCalls.length; i++) {
+    const elapsed = botCalls[i].at - botCalls[i - 50].at;
+    assert.ok(elapsed >= 1000, `요청 51건의 간격 ${elapsed}ms (마지막 요청 ${i + 1})`);
+  }
   assert.equal(f.roles.length, 21);
   assert.equal(f.channels.length, 102);
   assert.ok((await f.rows()).every((r) => r.error === null));
@@ -348,4 +351,22 @@ test("긴 경로 제한은 이미 완성된 팀을 게시하고 다음 실행에
   assert.equal(done.meeting, partial.meeting);
   assert.equal(f.channels.length, 12);
   assert.equal([...f.boards.values()][0].components.length, 2);
+});
+
+test("오래 걸린 마지막 요청은 응답이 온 뒤 1초까지 전역 한도에 포함", async (t) => {
+  let responded = 0;
+  const f = await fixture(t, async ({ path, method }) => {
+    if (method === "POST" && path.endsWith("/messages")) {
+      await sleep(80);
+      responded = Date.now();
+    }
+  });
+  await f.act(command("생성", "지연"));
+  await f.settled();
+  assert.ok(responded);
+  const slot = await f.db
+    .prepare("SELECT expires FROM discord_window ORDER BY rowid DESC LIMIT 1")
+    .first();
+  assert.ok(slot.expires >= responded + 1000);
+  assert.ok(slot.expires <= Date.now() + 1010);
 });
