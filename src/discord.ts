@@ -1,0 +1,164 @@
+export interface Env {
+  DB: D1Database;
+  DISCORD_APPLICATION_ID: string;
+  DISCORD_PUBLIC_KEY: string;
+  DISCORD_BOT_TOKEN: string;
+  GUILD_ID: string;
+  STAFF_ROLE_ID: string;
+  PANEL_CHANNEL_ID: string;
+}
+
+export interface Interaction {
+  id: string;
+  application_id: string;
+  type: number;
+  token: string;
+  guild_id?: string;
+  channel_id?: string;
+  member?: {
+    permissions?: string;
+    roles: string[];
+    user: { id: string; bot?: boolean };
+  };
+  message?: { id: string };
+  data?: {
+    name?: string;
+    custom_id?: string;
+    options?: { name: string; options?: { name: string; value: string }[] }[];
+  };
+}
+
+export const validId = (id: unknown): id is string =>
+  typeof id === "string" && /^[1-9]\d{16,19}$/.test(id);
+const fromHex = (value: string) => Uint8Array.from(value.match(/../g)!, (s) => parseInt(s, 16));
+
+export async function verify(req: Request, key: string, body: string) {
+  const ts = req.headers.get("x-signature-timestamp") ?? "";
+  const signature = req.headers.get("x-signature-ed25519") ?? "";
+  if (
+    !/^\d{10}$/.test(ts) ||
+    Math.abs(Date.now() / 1000 - Number(ts)) > 300 ||
+    !/^[a-f0-9]{128}$/i.test(signature) ||
+    !/^[a-f0-9]{64}$/i.test(key)
+  )
+    return false;
+  const pub = await crypto.subtle.importKey("raw", fromHex(key), "Ed25519", false, ["verify"]);
+  return crypto.subtle.verify(
+    "Ed25519",
+    pub,
+    fromHex(signature),
+    new TextEncoder().encode(ts + body),
+  );
+}
+
+export class DiscordError extends Error {
+  status: number;
+  retry: number;
+  code?: number;
+  constructor(status: number, code?: number, retry = 0) {
+    super("Discord HTTP " + status + (code ? " (" + code + ")" : ""));
+    this.status = status;
+    this.retry = retry;
+    this.code = code;
+  }
+}
+
+export class Discord {
+  env: Env;
+  constructor(env: Env) {
+    this.env = env;
+  }
+
+  async request<T = void>(method: string, path: string, body?: unknown): Promise<T> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+    if (!path.startsWith("/webhooks/")) headers.Authorization = "Bot " + this.env.DISCORD_BOT_TOKEN;
+    let res: Response;
+    try {
+      res = await fetch("https://discord.com/api/v10" + path, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        redirect: "manual",
+        signal: AbortSignal.timeout(6000),
+      });
+    } catch {
+      throw new Error("Discord 연결 실패");
+    }
+    if (!res.ok) {
+      const error = await res
+        .json<{ code?: number; retry_after?: number }>()
+        .catch(() => ({ code: undefined, retry_after: undefined }));
+      throw new DiscordError(res.status, error.code, Math.ceil((error.retry_after || 5) * 1000));
+    }
+    return (res.status === 204 ? undefined : await res.json()) as T;
+  }
+
+  guild<T>(path: string, body?: unknown) {
+    return this.request<T>(
+      body === undefined ? "GET" : "POST",
+      "/guilds/" + this.env.GUILD_ID + path,
+      body,
+    );
+  }
+
+  async feedback(i: Interaction, content: string) {
+    try {
+      await this.request(
+        "PATCH",
+        `/webhooks/${this.env.DISCORD_APPLICATION_ID}/${encodeURIComponent(i.token)}/messages/@original`,
+        { content, allowed_mentions: { parse: [] } },
+      );
+    } catch {
+      console.warn("비공개 응답 전송 실패", i.id);
+    }
+  }
+}
+
+export interface Role {
+  id: string;
+  name: string;
+  permissions: string;
+  managed?: boolean;
+}
+export interface Channel {
+  id: string;
+  name: string;
+  type: number;
+  parent_id?: string;
+  permission_overwrites?: ReturnType<typeof overwrites>;
+}
+
+export function safeRole(env: Env, role: Role | undefined, name: string) {
+  return (
+    !!role &&
+    role.name === name &&
+    role.permissions === "0" &&
+    !role.managed &&
+    role.id !== env.GUILD_ID &&
+    role.id !== env.STAFF_ROLE_ID &&
+    validId(role.id)
+  );
+}
+
+// @everyone의 열람을 막고 팀원과 운영진에게만 채팅·첨부·음성 권한을 부여한다.
+export function overwrites(env: Env, role: string) {
+  const view = 1n << 10n;
+  const sendMessages = 1n << 11n;
+  const attachFiles = 1n << 15n;
+  const readHistory = 1n << 16n;
+  const connect = 1n << 20n;
+  const speak = 1n << 21n;
+  const use = view | sendMessages | attachFiles | readHistory | connect | speak;
+  return [
+    { id: env.GUILD_ID, type: 0, allow: "0", deny: String(view) },
+    ...[env.STAFF_ROLE_ID, role].map((id) => ({
+      id,
+      type: 0,
+      allow: String(use),
+      deny: "0",
+    })),
+    { id: env.DISCORD_APPLICATION_ID, type: 1, allow: String(view), deny: "0" },
+  ];
+}
