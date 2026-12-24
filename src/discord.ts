@@ -115,7 +115,17 @@ export class Discord {
         : await res
             .json<{ code?: number; retry_after?: number; global?: boolean }>()
             .catch(() => undefined);
-      const retry = route && limit ? await recordLimit(this.env.DB, route, limit, res, error) : 0;
+      let retry = 0;
+      if (route && limit) {
+        try {
+          retry = await recordLimit(this.env.DB, route, limit, res, error);
+        } catch (cause) {
+          if (!res.ok || method !== "POST") throw cause;
+          // 이미 생성된 ID는 호출자가 저장할 수 있게 반환하고, 이번 실행의 후속 요청은 막는다.
+          this.requestsLeft = 0;
+          console.warn("Discord 생성 후 한도 기록 실패로 배치 중단", route);
+        }
+      }
       if (res.status === 429 && route && attempt++ < 2) continue;
       if (!res.ok) throw new DiscordError(res.status, error?.code, retry);
       return (res.status === 204 ? undefined : await res.json()) as T;

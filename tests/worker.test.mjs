@@ -370,3 +370,71 @@ test("오래 걸린 마지막 요청은 응답이 온 뒤 1초까지 전역 한�
   assert.ok(slot.expires >= responded + 1000);
   assert.ok(slot.expires <= Date.now() + 1010);
 });
+
+for (const [field, target] of [
+  ["role", "개발"],
+  ["meeting", "회의인증"],
+]) {
+  test(`한도 저장 실패 시 ${target} 생성 ID를 보존하고 다음 Cron에서 중복 없이 재개`, async (t) => {
+    const f = await fixture(t, ({ method, body }) => {
+      if (method === "POST" && body.name === target)
+        return { headers: { "X-RateLimit-Bucket": "fail-record" } };
+    });
+    await f.db
+      .prepare(
+        `
+      CREATE TRIGGER fail_limit BEFORE INSERT ON discord_limits
+      WHEN NEW.bucket LIKE '%:fail-record'
+      BEGIN SELECT RAISE(ABORT, 'simulated limit write failure'); END
+    `,
+      )
+      .run();
+
+    await f.act(command("일괄", "개발,기획"));
+    const resources = field === "role" ? f.roles : f.channels;
+    await until(async () => resources.some((r) => r.name === target) && (await f.idle()));
+    const created = resources.find((r) => r.name === target);
+    const [partial, pending] = await f.rows();
+    assert.equal(partial[field], created.id);
+    assert.equal(partial.error, null);
+    assert.equal(partial.slot, null);
+    assert.equal(pending.role, null);
+    assert.equal(f.calls.at(-1).body.name, target);
+    assert.ok(f.calls.at(-1).path.endsWith(field === "role" ? "/roles" : "/channels"));
+    assert.equal(f.boards.size, 0);
+
+    await f.db.prepare("DROP TRIGGER fail_limit").run();
+    await f.cron();
+    await f.settled();
+    const [done, next] = await f.rows();
+    assert.equal(done[field], created.id);
+    assert.deepEqual([done.slot, next.slot], [0, 1]);
+    assert.equal(f.roles.length, 3);
+    assert.equal(f.channels.length, 12);
+    assert.equal(f.boards.size, 1);
+  });
+}
+
+test("참여판 생성 후 전역 한도 기록이 실패해도 메시지 ID를 보존한다", async (t) => {
+  const f = await fixture(t, async ({ method, path }) => {
+    if (method === "POST" && path.endsWith("/messages")) {
+      await f.db
+        .prepare(
+          `
+        CREATE TRIGGER fail_window BEFORE UPDATE ON discord_window
+        BEGIN SELECT RAISE(ABORT, 'simulated window update failure'); END
+      `,
+        )
+        .run();
+    }
+  });
+  await f.act(command("생성", "기획"));
+  await until(async () => f.boards.size === 1 && (await f.idle()));
+  const panel = await f.db.prepare("SELECT message, dirty, error FROM panels").first();
+  assert.equal(panel.message, [...f.boards.keys()][0]);
+  assert.equal(panel.dirty, 0);
+  assert.equal(panel.error, null);
+  await f.db.prepare("DROP TRIGGER fail_window").run();
+  await f.cron();
+  assert.equal(f.boards.size, 1);
+});
