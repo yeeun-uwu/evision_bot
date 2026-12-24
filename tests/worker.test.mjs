@@ -174,3 +174,31 @@ test("동시 생성과 중복 이름 요청에도 한 팀만 게시", async (t) 
   assert.equal(f.channels.length, 7);
   assert.equal(f.boards.size, 1);
 });
+
+test("팀 역할의 이름·권한이 달라져도 본인은 탈퇴할 수 있고 재참여는 차단", async (t) => {
+  const f = await fixture(t);
+  await f.act(command("생성", "개발"));
+  await f.settled();
+  const [team] = await f.rows();
+  const [message] = f.boards.keys();
+  const role = f.roles.find((r) => r.id === team.role);
+  await f.act(click(message, team.id));
+  assert.ok(f.assigned.has(team.role));
+
+  role.name = "개발팀";
+  role.permissions = "8";
+  assert.match(await f.act(click(id(), team.id, "leave")), /현재 참여판/);
+  assert.ok(f.assigned.has(team.role));
+  const before = f.calls.length;
+  assert.match(await f.act(click(message, team.id, "leave")), /탈퇴했어요/);
+  assert.ok(!f.assigned.has(team.role));
+  assert.deepEqual(
+    f.calls
+      .slice(before)
+      .filter((c) => !c.path.startsWith("/webhooks/"))
+      .map((c) => c.method),
+    ["DELETE"],
+  );
+  assert.match(await f.act(click(message, team.id)), /역할이 변경/);
+  assert.ok(!f.assigned.has(team.role));
+});

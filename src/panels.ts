@@ -75,10 +75,21 @@ export async function membership(
   )
     .bind(pageSize, env.GUILD_ID, id, env.PANEL_CHANNEL_ID, message)
     .first<Team>();
-  if (!team?.role || team.staff !== env.STAFF_ROLE_ID) return "현재 참여판에서 다시 선택해 주세요.";
-  const role = (await api.guild<Role[]>("/roles")).find((r) => r.id === team.role);
-  if (!safeRole(env, role, team.name))
-    return "팀 역할이 변경됐어요. 운영진에게 확인을 요청해 주세요.";
+  if (
+    !team ||
+    !validId(team.role) ||
+    team.staff !== env.STAFF_ROLE_ID ||
+    team.role === env.GUILD_ID ||
+    team.role === env.STAFF_ROLE_ID
+  ) {
+    return "현재 참여판에서 다시 선택해 주세요.";
+  }
+  // 참여할 때만 역할의 현재 권한을 검사한다. 탈퇴는 본인의 저장된 팀 역할만 제거한다.
+  if (join) {
+    const role = (await api.guild<Role[]>("/roles")).find((r) => r.id === team.role);
+    if (!safeRole(env, role, team.name))
+      return "팀 역할이 변경됐어요. 운영진에게 확인을 요청해 주세요.";
+  }
   await api.request(
     join ? "PUT" : "DELETE",
     `/guilds/${env.GUILD_ID}/members/${user}/roles/${team.role}`,
