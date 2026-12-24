@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Miniflare, convertV4MiniflareOptions, Response as MockResponse } from "miniflare";
 
@@ -33,7 +33,7 @@ async function until(check) {
   assert.fail("비동기 작업 시간 초과: " + String(check));
 }
 
-async function fixture(t) {
+async function fixture(t, intercept = () => undefined) {
   const roles = [{ id: staff, name: "운영진", permissions: "8" }];
   const channels = [
     { id: panel, name: "공지", type: 0 },
@@ -69,13 +69,20 @@ async function fixture(t) {
         const path = url.pathname.replace(/^\/api\/v10/, "");
         const method = req.method;
         const body = JSON.parse((await req.text()) || "null");
-        calls.push({ method, path, body });
+        const call = { method, path, body, at: Date.now() };
+        calls.push(call);
         if (path.startsWith("/webhooks/")) {
           assert.equal(req.headers.get("Authorization"), null);
           feedback.push(body.content);
           return json({});
         }
         assert.equal(req.headers.get("Authorization"), "Bot fake");
+        const override = intercept(call);
+        if (override?.status)
+          return MockResponse.json(override.body ?? {}, {
+            status: override.status,
+            headers: override.headers,
+          });
         if (faults.has(body?.name)) {
           const status = faults.get(body.name);
           faults.delete(body.name);
@@ -90,7 +97,7 @@ async function fixture(t) {
           if (method === "POST") {
             const record = { ...body, id: id() };
             values.push(record);
-            return json(record, 201);
+            return MockResponse.json(record, { status: 201, headers: override?.headers });
           }
         }
         const base = "/channels/" + panel + "/messages";
@@ -119,7 +126,11 @@ async function fixture(t) {
 
   t.after(() => mf.dispose());
   const db = await mf.getD1Database("DB");
-  const migration = readFileSync("migrations/0001_teams.sql", "utf8");
+  const migration = readdirSync("migrations")
+    .filter((name) => name.endsWith(".sql"))
+    .sort()
+    .map((name) => readFileSync("migrations/" + name, "utf8"))
+    .join("\n");
   await db.batch(
     migration
       .split(";")
@@ -162,6 +173,7 @@ async function fixture(t) {
     return feedback.at(-1);
   };
   return {
+    db,
     roles,
     channels,
     boards,

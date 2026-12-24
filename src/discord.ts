@@ -1,3 +1,5 @@
+import { reserveRequest, recordLimit, routeKey } from "./limits.ts";
+
 export interface Env {
   DB: D1Database;
   DISCORD_APPLICATION_ID: string;
@@ -63,36 +65,62 @@ export class DiscordError extends Error {
   }
 }
 
+// Worker 실행 한도에 닿기 전에 멈추면 저장된 단계부터 다음 Cron이 이어받는다.
+export class BatchPaused extends Error {}
+
 export class Discord {
   env: Env;
-  constructor(env: Env) {
+  requestsLeft = 50;
+  deadline: number;
+
+  constructor(env: Env, scheduled = false) {
     this.env = env;
+    // HTTP waitUntil 30초, Cron은 120초 잠금 만료 전에 종료한다.
+    this.deadline = Date.now() + (scheduled ? 105_000 : 27_000);
   }
 
   async request<T = void>(method: string, path: string, body?: unknown): Promise<T> {
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-    };
-    if (!path.startsWith("/webhooks/")) headers.Authorization = "Bot " + this.env.DISCORD_BOT_TOKEN;
-    let res: Response;
-    try {
-      res = await fetch("https://discord.com/api/v10" + path, {
-        method,
-        headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
-        redirect: "manual",
-        signal: AbortSignal.timeout(6000),
-      });
-    } catch {
-      throw new Error("Discord 연결 실패");
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const webhook = path.startsWith("/webhooks/");
+    if (!webhook) headers.Authorization = "Bot " + this.env.DISCORD_BOT_TOKEN;
+    const route = webhook ? null : routeKey(method, path);
+
+    for (let attempt = 0; ;) {
+      if (this.requestsLeft === 0 || Date.now() + 6000 > this.deadline) throw new BatchPaused();
+      const limit = route ? await reserveRequest(this.env.DB, route) : null;
+      const delay = limit?.wait ?? 0;
+      if (delay > 0) {
+        if (Date.now() + delay + 6000 > this.deadline)
+          throw new DiscordError(429, undefined, delay);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
+      }
+
+      this.requestsLeft--;
+      let res: Response;
+      try {
+        res = await fetch("https://discord.com/api/v10" + path, {
+          method,
+          headers,
+          body: body === undefined ? undefined : JSON.stringify(body),
+          redirect: "manual",
+          signal: AbortSignal.timeout(6000),
+        });
+      } catch {
+        throw new Error("Discord 연결 실패");
+      }
+      const error = res.ok
+        ? undefined
+        : await res
+            .json<{ code?: number; retry_after?: number; global?: boolean }>()
+            .catch(() => undefined);
+      const retry = route
+        ? await recordLimit(this.env.DB, route, limit?.bucket ?? null, res, error)
+        : 0;
+      if (res.status === 429 && route && attempt++ < 2) continue;
+      if (!res.ok) throw new DiscordError(res.status, error?.code, retry);
+      return (res.status === 204 ? undefined : await res.json()) as T;
     }
-    if (!res.ok) {
-      const error = await res
-        .json<{ code?: number; retry_after?: number }>()
-        .catch(() => ({ code: undefined, retry_after: undefined }));
-      throw new DiscordError(res.status, error.code, Math.ceil((error.retry_after || 5) * 1000));
-    }
-    return (res.status === 204 ? undefined : await res.json()) as T;
   }
 
   guild<T>(path: string, body?: unknown) {

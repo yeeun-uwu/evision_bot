@@ -35,9 +35,11 @@ async function processAction(
     content = await run();
   } catch (e) {
     content =
-      e instanceof DiscordError
-        ? e.message + " · 봇 권한과 역할 순서를 확인한 다음 다시 시도해 주세요."
-        : "요청을 완료하지 못했어요. 운영진에게 확인을 요청해 주세요.";
+      e instanceof DiscordError && e.status === 429
+        ? "Discord 요청이 많아요. " + Math.ceil(e.retry / 1000) + "초 후 다시 시도해 주세요."
+        : e instanceof DiscordError
+          ? e.message + " · 봇 권한과 역할 순서를 확인한 다음 다시 시도해 주세요."
+          : "요청을 완료하지 못했어요. 운영진에게 확인을 요청해 주세요.";
     start = false;
   }
   await api.feedback(i, content);
@@ -119,6 +121,6 @@ export default {
     }
   },
   async scheduled(_event: ScheduledController, env: Env) {
-    if (configured(env)) await drain(new Discord(env));
+    if (configured(env)) await drain(new Discord(env, true));
   },
 } satisfies ExportedHandler<Env>;

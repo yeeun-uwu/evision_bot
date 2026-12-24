@@ -58,13 +58,20 @@ export async function enqueue(env: Env, names: string[]) {
   return results.reduce((sum, r) => sum + r.meta.changes, 0);
 }
 
-export async function provision(api: Discord, team: Team) {
+export async function guildSnapshot(api: Discord) {
+  const roles = await api.guild<Role[]>("/roles");
+  const channels = await api.guild<Channel[]>("/channels");
+  return { roles, channels };
+}
+
+export async function provision(
+  api: Discord,
+  team: Team,
+  snapshot: { roles: Role[]; channels: Channel[] },
+) {
   const env = api.env;
   if (team.staff !== env.STAFF_ROLE_ID) throw new SetupError("운영진 역할 설정 변경 확인 필요");
-  const [roles, channels] = await Promise.all([
-    api.guild<Role[]>("/roles"),
-    api.guild<Channel[]>("/channels"),
-  ]);
+  const { roles, channels } = snapshot;
   if (!roles.some((r) => r.id === team.staff && !r.managed))
     throw new SetupError("운영진 역할 확인 필요");
   if (!channels.some((c) => c.id === env.PANEL_CHANNEL_ID && c.type === 0))
@@ -97,6 +104,7 @@ export async function provision(api: Discord, team: Team) {
       mentionable: false,
       hoist: false,
     });
+    roles.push(role);
     await remember("role", role.id);
   }
   if (!safeRole(env, role, team.name)) throw new SetupError("팀 역할 변경 확인 필요");
@@ -129,6 +137,7 @@ export async function provision(api: Discord, team: Team) {
       parent_id,
       permission_overwrites,
     });
+    channels.push(channel);
     await remember(field, channel.id);
     verifyChannel(channel, name, type, parent_id);
     return channel.id;

@@ -1,11 +1,11 @@
-import { Discord, DiscordError, type Env } from "./discord.ts";
-import { provision, SetupError, type Panel, type Team } from "./teams.ts";
+import { BatchPaused, Discord, DiscordError, type Env } from "./discord.ts";
+import { guildSnapshot, provision, SetupError, type Panel, type Team } from "./teams.ts";
 import { publish } from "./panels.ts";
 
 const waiting =
-  "SELECT * FROM teams WHERE guild=? AND slot IS NULL AND error IS NULL AND retry_at<=? ORDER BY id LIMIT 1";
+  "SELECT * FROM teams WHERE guild=? AND slot IS NULL AND error IS NULL AND retry_at<=? ORDER BY id LIMIT 20";
 const dirty =
-  "SELECT * FROM panels WHERE guild=? AND dirty=1 AND error IS NULL AND retry_at<=? ORDER BY page LIMIT 1";
+  "SELECT * FROM panels WHERE guild=? AND dirty=1 AND error IS NULL AND retry_at<=? ORDER BY page LIMIT 20";
 
 async function failure(env: Env, task: Team | Panel, e: unknown) {
   const rate = e instanceof DiscordError && e.status === 429;
@@ -24,15 +24,15 @@ async function failure(env: Env, task: Team | Panel, e: unknown) {
     .run();
 }
 
-// 한 번에 팀 하나와 참여판 하나를 처리한다. 중단된 작업은 잠금 만료 후 Cron이 이어받는다.
+// 요청과 Cron이 겹쳐도 한 실행만 팀을 만들고, 마지막에 변경된 참여판을 한 번씩 갱신한다.
 export async function drain(api: Discord) {
   const env = api.env;
   const { DB, GUILD_ID: guildId } = env;
   const owner = crypto.randomUUID();
   const now = Date.now();
-  const pending = () => DB.prepare(waiting).bind(guildId, now).first<Team>();
-  const board = () => DB.prepare(dirty).bind(guildId, now).first<Panel>();
-  if (!(await pending()) && !(await board())) return;
+  const pending = () => DB.prepare(waiting).bind(guildId, Date.now());
+  const boards = () => DB.prepare(dirty).bind(guildId, Date.now());
+  if (!(await pending().first()) && !(await boards().first())) return;
   const lock = await DB.prepare(
     `
       INSERT INTO leases (guild, owner, expires) VALUES (?, ?, ?)
@@ -44,20 +44,28 @@ export async function drain(api: Discord) {
     .run();
   if (!lock.meta.changes) return;
   try {
-    const team = await pending();
-    if (team) {
+    const { results: teams } = await pending().all<Team>();
+    let snapshot;
+    for (const team of teams) {
+      // 역할 1개와 채널 5개를 만들고 참여판을 갱신할 여유를 남긴다.
+      if (api.requestsLeft < 8) break;
       try {
-        await provision(api, team);
+        snapshot ??= await guildSnapshot(api);
+        await provision(api, team, snapshot);
       } catch (e) {
+        if (e instanceof BatchPaused) break;
         await failure(env, team, e);
+        if (!snapshot || (e instanceof DiscordError && [401, 403, 429].includes(e.status))) break;
       }
     }
-    const panel = await board();
-    if (panel) {
+    const { results: panels } = await boards().all<Panel>();
+    for (const panel of panels) {
       try {
         await publish(api, panel);
       } catch (e) {
+        if (e instanceof BatchPaused) break;
         await failure(env, panel, e);
+        if (e instanceof DiscordError && e.status === 429) break;
       }
     }
   } finally {

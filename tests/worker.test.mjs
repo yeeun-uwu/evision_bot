@@ -1,6 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { setTimeout as sleep } from "node:timers/promises";
 import { parseNames } from "../src/teams.ts";
 import {
   fixture,
@@ -120,15 +119,14 @@ test("기존 역할, 카테고리 및 포럼 보존", async (t) => {
   assert.match(rows[1].error, /동일한 역할/);
   assert.equal(f.calls.filter((c) => c.method !== "GET" && !c.path.includes("webhooks")).length, 0);
 });
-test("429 대기 후 동시 Cron 재개, 여섯 번째 팀 분리와 참여판 복구", async (t) => {
+test("짧은 429는 같은 실행에서 기다린 뒤 재개하고 참여판 분리와 복구 지원", async (t) => {
   const f = await fixture(t);
   f.faults.set("회의실", 429);
   await f.act(command("일괄", "가,나,다,라,마,바"));
-  await until(async () => !!(await f.rows())[0]?.retry_at && (await f.idle()));
-  await sleep(40);
-  await Promise.all([f.cron(), f.cron()]);
-  for (let k = 0; k < 5; k++) await f.cron();
   await f.settled();
+  const attempts = f.calls.filter((c) => c.body?.name === "회의실");
+  assert.equal(attempts.length, 7);
+  assert.ok(attempts[1].at - attempts[0].at >= 20);
   assert.equal(f.roles.length, 7);
   assert.equal(f.channels.length, 32);
   assert.deepEqual(
@@ -201,4 +199,153 @@ test("팀 역할의 이름·권한이 달라져도 본인은 탈퇴할 수 있�
   );
   assert.match(await f.act(click(message, team.id)), /역할이 변경/);
   assert.ok(!f.assigned.has(team.role));
+});
+
+test("20팀 생성은 최초 실행과 Cron 두 번에 완료하고 실행별 요청 한도를 지킨다", async (t) => {
+  const f = await fixture(t);
+  const names = Array.from({ length: 20 }, (_, i) => "팀" + (i + 1));
+  await f.act(command("일괄", names.join(",")));
+  await until(async () => f.boards.size === 2 && (await f.idle()));
+  let start = 0;
+  for (const expected of [7, 14, 20]) {
+    if (start) await f.cron();
+    assert.equal((await f.rows()).filter((r) => r.slot !== null).length, expected);
+    const calls = f.calls.slice(start);
+    assert.ok(calls.length <= 50);
+    assert.equal(calls.filter((c) => c.method === "GET").length, 2);
+    assert.equal(
+      calls.filter((c) => c.path.includes("/messages") && !c.path.startsWith("/webhooks/")).length,
+      2,
+    );
+    start = f.calls.length;
+  }
+  assert.deepEqual(
+    [...f.boards.values()].map((b) => b.components.length),
+    [5, 5, 5, 5],
+  );
+  // Cron을 실제 1분 간격보다 빠르게 호출해도 1초 안에 51번째 요청을 보내지 않는다.
+  const botCalls = f.calls.filter((c) => !c.path.startsWith("/webhooks/"));
+  for (let i = 50; i < botCalls.length; i++)
+    assert.ok(botCalls[i].at - botCalls[i - 50].at >= 1000);
+  assert.equal(f.roles.length, 21);
+  assert.equal(f.channels.length, 102);
+  assert.ok((await f.rows()).every((r) => r.error === null));
+});
+
+test("성공 응답의 남은 한도와 초 단위 Reset-After를 다음 채널 생성 전에 반영", async (t) => {
+  const f = await fixture(t, ({ body }) =>
+    body?.type === 4
+      ? {
+          headers: {
+            "X-RateLimit-Bucket": "channels",
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset-After": "0.075",
+          },
+        }
+      : undefined,
+  );
+  await f.act(command("생성", "한국어"));
+  await f.settled();
+  const channels = f.calls.filter((c) => c.method === "POST" && c.path.endsWith("/channels"));
+  assert.equal(channels.length, 5);
+  assert.ok(channels[1].at - channels[0].at >= 75);
+});
+
+test("429에서 Retry-After가 본문의 대기보다 길면 더 기다리고 같은 단계만 재시도", async (t) => {
+  let once = true;
+  const f = await fixture(t, ({ body }) => {
+    if (once && body?.name === "개인인증") {
+      once = false;
+      return {
+        status: 429,
+        body: { retry_after: 0.01 },
+        headers: { "Retry-After": "0.08", "X-RateLimit-Remaining": "1" },
+      };
+    }
+  });
+  await f.act(command("생성", "연구"));
+  await f.settled();
+  const attempts = f.calls.filter((c) => c.body?.name === "개인인증");
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[1].at - attempts[0].at >= 80);
+  assert.equal(f.channels.length, 7);
+});
+
+test("전역 429는 다른 경로와 다음 Cron까지 막고 만료 후 동시 실행에도 중복 생성하지 않는다", async (t) => {
+  let once = true;
+  const f = await fixture(t, ({ body }) => {
+    if (once && body?.name === "나") {
+      once = false;
+      return { status: 429, body: { retry_after: 600, global: true } };
+    }
+  });
+  await f.act(command("일괄", "가,나,다"));
+  await until(async () => !!(await f.rows())[1]?.retry_at && (await f.idle()));
+  assert.equal(f.boards.size, 0);
+  const count = f.calls.length;
+  await f.cron();
+  assert.equal(f.calls.length, count);
+  assert.equal(f.roles.length, 2);
+  const global = await f.db
+    .prepare("SELECT until_ms FROM discord_limits WHERE route='global'")
+    .first();
+  assert.ok(global.until_ms >= f.calls.at(-1).at + 600000);
+  await f.db.batch(
+    [
+      "UPDATE discord_limits SET until_ms=0",
+      "UPDATE teams SET retry_at=0",
+      "UPDATE panels SET retry_at=0",
+    ].map((sql) => f.db.prepare(sql)),
+  );
+  await Promise.all([f.cron(), f.cron()]);
+  await f.settled();
+  assert.equal(f.roles.length, 4);
+  assert.equal(f.channels.length, 17);
+  assert.equal(f.boards.size, 1);
+  assert.equal([...f.boards.values()][0].components.length, 3);
+});
+
+test("같은 버킷을 쓰는 서로 다른 경로도 한도가 회복되기 전에는 호출하지 않는다", async (t) => {
+  const f = await fixture(t, ({ method, path, body }) => {
+    if (method !== "POST" || !path.startsWith("/guilds/")) return;
+    const exhausted = body.name === "회의실";
+    return {
+      headers: {
+        "X-RateLimit-Bucket": "shared",
+        "X-RateLimit-Remaining": exhausted ? "0" : "3",
+        "X-RateLimit-Reset-After": "0.08",
+      },
+    };
+  });
+  await f.act(command("일괄", "기획,개발"));
+  await f.settled();
+  const lastChannel = f.calls.find((c) => c.body?.name === "회의실");
+  const nextRole = f.calls.find((c) => c.body?.name === "개발" && c.path.endsWith("/roles"));
+  assert.ok(nextRole.at - lastChannel.at >= 80);
+  assert.equal(f.boards.size, 1);
+});
+
+test("긴 경로 제한은 이미 완성된 팀을 게시하고 다음 실행에서 저장한 채널부터 재개", async (t) => {
+  let attempts = 0;
+  const f = await fixture(t, ({ body }) => {
+    if (body?.name === "개인인증" && ++attempts === 2)
+      return { status: 429, headers: { "Retry-After": "500", "X-RateLimit-Scope": "shared" } };
+  });
+  await f.act(command("일괄", "기획,개발"));
+  await until(async () => f.boards.size === 1 && (await f.idle()));
+  const [, partial] = await f.rows();
+  assert.ok(partial.meeting);
+  assert.equal(partial.personal, null);
+  assert.ok(partial.retry_at > Date.now());
+  assert.equal([...f.boards.values()][0].components.length, 1);
+  await f.db.batch([
+    f.db.prepare("UPDATE teams SET retry_at=0"),
+    f.db.prepare("UPDATE discord_limits SET until_ms=0"),
+  ]);
+  await f.cron();
+  await f.settled();
+  const [, done] = await f.rows();
+  assert.equal(done.meeting, partial.meeting);
+  assert.equal(f.channels.length, 12);
+  assert.equal([...f.boards.values()][0].components.length, 2);
 });
