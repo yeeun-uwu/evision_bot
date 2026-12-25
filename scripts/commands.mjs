@@ -21,11 +21,21 @@ const command = {
       ],
     })),
     { type: 1, name: "현황", description: "팀 생성과 참여판 상태 확인" },
-    {
+    ...["배정", "해제"].map((name) => ({
       type: 1,
-      name: "갱신",
-      description: "공용 참여판 갱신 또는 삭제된 참여판 복구",
-    },
+      name,
+      description: name === "배정" ? "멤버에게 팀 역할 추가" : "멤버의 해당 팀 역할만 해제",
+      options: [
+        {
+          type: 3,
+          name: "이름",
+          description: "생성이 완료된 팀 이름",
+          required: true,
+          max_length: 60,
+        },
+        { type: 6, name: "멤버", description: "대상 서버 멤버", required: true },
+      ],
+    })),
   ],
 };
 if (process.argv.length === 2) console.log(JSON.stringify(command, null, 2));

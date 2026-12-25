@@ -22,13 +22,6 @@ export type Team = {
   slot: number | null;
   error: string | null;
 } & Record<Resource, string | null>;
-export type Panel = {
-  page: number;
-  message: string | null;
-  channel: string;
-  error: string | null;
-};
-export const pageSize = 5;
 const key = (name: string) => name.normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
 export class SetupError extends Error {}
 
@@ -74,9 +67,6 @@ export async function provision(
   const { roles, channels } = snapshot;
   if (!roles.some((r) => r.id === team.staff && !r.managed))
     throw new SetupError("운영진 역할 확인 필요");
-  if (!channels.some((c) => c.id === env.PANEL_CHANNEL_ID && c.type === 0))
-    throw new SetupError("공용 일반 텍스트 채널 확인 필요");
-
   // 생성 직후 ID를 기록한다. 이름만 같은 기존 리소스는 가져오지 않는다.
   async function remember(field: Resource, id: string) {
     if (!validId(id)) throw new SetupError("생성 ID 확인 필요");
@@ -154,21 +144,45 @@ export async function provision(
       throw new SetupError(name + " 중복 확인 필요");
     await create(field, name, type, parent);
   }
-  const { DB, GUILD_ID: guildId, PANEL_CHANNEL_ID: channelId } = env;
-  await DB.batch([
-    DB.prepare(
-      `
-      UPDATE teams
-      SET slot = (SELECT COALESCE(MAX(slot), -1) + 1 FROM teams WHERE guild = ?)
-      WHERE id = ? AND slot IS NULL
-    `,
-    ).bind(guildId, team.id),
-    DB.prepare(
-      `
-      INSERT INTO panels (guild, page, channel)
-      SELECT guild, CAST(slot / ? AS INTEGER), ? FROM teams WHERE id = ?
-      ON CONFLICT (guild, page) DO UPDATE SET dirty = 1, error = NULL
-    `,
-    ).bind(pageSize, channelId, team.id),
-  ]);
+  // 이미 배포된 스키마의 완료 표시를 유지한다.
+  await env.DB.prepare(
+    `
+    UPDATE teams
+    SET slot = (SELECT COALESCE(MAX(slot), -1) + 1 FROM teams WHERE guild = ?)
+    WHERE id = ? AND slot IS NULL
+  `,
+  )
+    .bind(env.GUILD_ID, team.id)
+    .run();
+}
+
+export async function assignRole(api: Discord, name: string, user: string, assign: boolean) {
+  const env = api.env;
+  const team = await env.DB.prepare(
+    `
+    SELECT name, role, staff FROM teams
+    WHERE guild = ? AND name_key = ? AND slot IS NOT NULL
+  `,
+  )
+    .bind(env.GUILD_ID, key(name))
+    .first<Pick<Team, "name" | "role" | "staff">>();
+  if (
+    !team ||
+    !validId(team.role) ||
+    team.staff !== env.STAFF_ROLE_ID ||
+    team.role === env.STAFF_ROLE_ID ||
+    team.role === env.GUILD_ID
+  )
+    return "생성이 완료된 팀과 운영진 역할 설정을 확인해 주세요.";
+  if (assign) {
+    const role = (await api.guild<Role[]>("/roles")).find((r) => r.id === team.role);
+    if (!safeRole(env, role, team.name)) return "팀 역할이 변경됐어요. 권한을 확인해 주세요.";
+  }
+  await api.request(
+    assign ? "PUT" : "DELETE",
+    `/guilds/${env.GUILD_ID}/members/${user}/roles/${team.role}`,
+  );
+  return assign
+    ? `<@${user}> 멤버를 ${team.name}에 배정했어요.`
+    : `<@${user}> 멤버의 ${team.name} 역할을 해제했어요.`;
 }

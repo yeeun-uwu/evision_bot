@@ -7,7 +7,7 @@ let serial = 100000000000000000n;
 const id = () => String(++serial);
 const [guild, staff, app, panel, user, forum] = Array.from({ length: 6 }, id);
 const member = { user: { id: user }, roles: [], permissions: "0" };
-const operator = { ...member, roles: [staff] };
+const operator = { user: { id: id() }, roles: [staff], permissions: "0" };
 const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
 const publicKey = Buffer.from(await crypto.subtle.exportKey("raw", pair.publicKey)).toString("hex");
 const command = (name, raw = "", actor = operator) => ({
@@ -16,6 +16,23 @@ const command = (name, raw = "", actor = operator) => ({
   data: {
     name: "팀",
     options: [{ name, options: [{ name: "이름", value: raw }] }],
+  },
+});
+const assignment = (name, team, actor = operator) => ({
+  type: 2,
+  member: actor,
+  data: {
+    name: "팀",
+    resolved: { users: { [user]: { id: user } }, members: { [user]: { roles: [] } } },
+    options: [
+      {
+        name,
+        options: [
+          { name: "이름", type: 3, value: team },
+          { name: "멤버", type: 6, value: user },
+        ],
+      },
+    ],
   },
 });
 const click = (message, team, action = "join") => ({
@@ -39,8 +56,7 @@ async function fixture(t, intercept = () => undefined) {
     { id: panel, name: "공지", type: 0 },
     { id: forum, name: "기존 포럼", type: 15 },
   ];
-  const boards = new Map(),
-    assigned = new Set(),
+  const assigned = new Set(),
     feedback = [],
     calls = [];
   const faults = new Map();
@@ -61,7 +77,6 @@ async function fixture(t, intercept = () => undefined) {
         DISCORD_BOT_TOKEN: "fake",
         GUILD_ID: guild,
         STAFF_ROLE_ID: staff,
-        PANEL_CHANNEL_ID: panel,
       },
       async outboundService(req) {
         const url = new URL(req.url);
@@ -99,18 +114,6 @@ async function fixture(t, intercept = () => undefined) {
             values.push(record);
             return MockResponse.json(record, { status: 201, headers: override?.headers });
           }
-        }
-        const base = "/channels/" + panel + "/messages";
-        if (path === base && method === "POST") {
-          const mid = id();
-          boards.set(mid, body);
-          return json({ id: mid });
-        }
-        if (path.startsWith(base + "/") && method === "PATCH") {
-          const mid = path.split("/").at(-1);
-          if (!boards.has(mid)) return json({ code: 10008 }, 404);
-          boards.set(mid, body);
-          return json({ id: mid });
         }
         if (path.startsWith("/guilds/" + guild + "/members/" + user + "/roles/")) {
           const rid = path.split("/").at(-1);
@@ -176,7 +179,7 @@ async function fixture(t, intercept = () => undefined) {
     db,
     roles,
     channels,
-    boards,
+
     assigned,
     feedback,
     calls,
@@ -190,4 +193,4 @@ async function fixture(t, intercept = () => undefined) {
   };
 }
 
-export { fixture, until, click, command, id, member, guild, staff, app, forum };
+export { fixture, until, click, assignment, command, id, member, guild, staff, app, forum };

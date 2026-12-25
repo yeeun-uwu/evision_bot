@@ -1,6 +1,5 @@
 import { Discord, DiscordError, validId, verify, type Env, type Interaction } from "./discord.ts";
-import { enqueue, parseNames } from "./teams.ts";
-import { membership } from "./panels.ts";
+import { enqueue, parseNames, assignRole } from "./teams.ts";
 import { drain, status } from "./jobs.ts";
 
 const reply = (content: string) =>
@@ -9,9 +8,7 @@ const reply = (content: string) =>
     data: { content, flags: 64, allowed_mentions: { parse: [] } },
   });
 const configured = (env: Env) =>
-  [env.GUILD_ID, env.STAFF_ROLE_ID, env.PANEL_CHANNEL_ID, env.DISCORD_APPLICATION_ID].every(
-    validId,
-  ) &&
+  [env.GUILD_ID, env.STAFF_ROLE_ID, env.DISCORD_APPLICATION_ID].every(validId) &&
   env.GUILD_ID !== env.STAFF_ROLE_ID &&
   !!env.DISCORD_BOT_TOKEN &&
   !!env.DB;
@@ -75,14 +72,7 @@ export default {
       ctx.waitUntil(processAction(api, i, run, start));
       return Response.json({ type: 5, data: { flags: 64 } });
     };
-    if (i.type === 3) {
-      const match = /^team:(join|leave):([1-9]\d{0,9})$/.exec(i.data?.custom_id ?? "");
-      const user = i.member.user.id,
-        message = i.message?.id;
-      if (!match || !validId(message) || i.channel_id !== env.PANEL_CHANNEL_ID)
-        return reply("공용 팀 참여판을 이용해 주세요.");
-      return defer(() => membership(api, Number(match[2]), user, message, match[1] === "join"));
-    }
+    if (i.type === 3) return reply("팀 배정과 해제는 운영진에게 요청해 주세요.");
     if (i.type !== 2 || i.data?.name !== "팀") return reply("지원하지 않는 요청이에요.");
     const bits = i.member.permissions ?? "0";
     const admin = /^\d+$/.test(bits) && (BigInt(bits) & 8n) !== 0n;
@@ -92,17 +82,22 @@ export default {
     switch (sub?.name) {
       case "현황":
         return defer(() => status(env));
-      case "갱신":
-        return defer(async () => {
-          const result = await env.DB.prepare(
-            "UPDATE panels SET dirty=1,error=NULL,retry_at=0 WHERE guild=?",
-          )
-            .bind(env.GUILD_ID)
-            .run();
-          return result.meta.changes
-            ? "공용 참여판 갱신을 요청했어요. /팀 현황에서 확인해 주세요."
-            : "완성된 팀이 없어요.";
-        }, true);
+      case "배정":
+      case "해제": {
+        const name = sub.options?.find((o) => o.name === "이름")?.value;
+        const target = sub.options?.find((o) => o.name === "멤버" && o.type === 6)?.value;
+        const resolved = i.data.resolved;
+        if (!name || !parseNames(name, false)) return reply("팀 이름을 하나 입력해 주세요.");
+        if (
+          !validId(target) ||
+          !resolved?.members?.[target] ||
+          resolved.users?.[target]?.id !== target ||
+          resolved.users[target]?.bot
+        ) {
+          return reply("서버에 있는 멤버를 한 명 선택해 주세요.");
+        }
+        return defer(() => assignRole(api, name, target, sub.name === "배정"));
+      }
       case "생성":
       case "일괄": {
         const raw = sub.options?.find((o) => o.name === "이름")?.value;

@@ -6,6 +6,7 @@ import {
   fixture,
   until,
   click,
+  assignment,
   command,
   id,
   member,
@@ -27,7 +28,7 @@ test("서명, PING, 서버와 요청별 권한 확인", async (t) => {
   assert.deepEqual(await f.send({ type: 1 }), { type: 1 });
   assert.equal(await f.send({ type: 1 }, { invalid: true }), 401);
   assert.equal(await f.send({ type: 1 }, { age: 360 }), 401);
-  for (const name of ["생성", "일괄", "현황", "갱신"]) {
+  for (const name of ["생성", "일괄", "현황", "배정", "해제"]) {
     const denied = await f.send(command(name, "기획", member));
     assert.equal(denied.type, 4);
     assert.equal(denied.data.flags, 64);
@@ -37,11 +38,10 @@ test("서명, PING, 서버와 요청별 권한 확인", async (t) => {
   assert.equal(f.calls.length, 0);
   assert.match(await f.act(command("현황", "", { ...member, permissions: "8" })), /완료 0/);
 });
-test("일괄 생성, Cron, 비공개 권한, 팀별 참여·탈퇴와 요청 재전송", async (t) => {
+test("일괄 생성, Cron, 비공개 권한, 운영진 배정·해제와 요청 재전송", async (t) => {
   const f = await fixture(t);
   await f.act(command("일괄", "기획,개발,기획"));
-  await until(async () => f.boards.size === 1 && (await f.idle()));
-  await f.cron();
+
   await f.settled();
   const teams = await f.rows();
   assert.equal(teams.length, 2);
@@ -73,20 +73,39 @@ test("일괄 생성, Cron, 비공개 권한, 팀별 참여·탈퇴와 요청 재
   }
   assert.equal(f.channels.length, 12);
   assert.ok(f.calls.every((c) => !c.path.includes(forum)));
-  const [[mid, board]] = f.boards;
-  assert.equal(board.components.length, 2);
-  const join = { ...click(mid, teams[0].id), id: id() };
+  assert.equal(
+    f.calls.some((c) => c.path.startsWith("/channels/")),
+    false,
+  );
+  const join = { ...assignment("배정", "기획"), id: id() };
   await f.act(join);
-  await f.act(click(mid, teams[1].id));
+  await f.act(assignment("배정", "개발"));
   assert.deepEqual(f.assigned, new Set(teams.map((t) => t.role)));
-  await f.act(click(mid, teams[0].id, "leave"));
+  await f.act(assignment("해제", "기획"));
   await f.send(join);
   await f.act(command("현황"));
   assert.deepEqual(f.assigned, new Set([teams[1].role]));
-  assert.match(await f.act(click(id(), teams[0].id)), /현재 참여판/);
-  f.roles[1].permissions = "8";
-  assert.match(await f.act(click(mid, teams[0].id)), /역할이 변경/);
-  assert.equal(f.assigned.size, 1);
+});
+
+test("일반 멤버와 폐지된 버튼, 서버에 없는 계정 및 봇은 역할 변경 불가", async (t) => {
+  const f = await fixture(t);
+  await f.act(command("생성", "기획"));
+  await f.settled();
+  const [team] = await f.rows();
+  for (const action of ["배정", "해제"]) {
+    assert.match((await f.send(assignment(action, "기획", member))).data.content, /운영진/);
+  }
+  for (const action of ["join", "leave"]) {
+    assert.equal((await f.send(click(id(), team.id, action))).type, 4);
+  }
+  const absent = assignment("배정", "기획");
+  absent.data.resolved.members = {};
+  assert.equal((await f.send(absent)).type, 4);
+  const bot = assignment("배정", "기획");
+  Object.values(bot.data.resolved.users)[0].bot = true;
+  assert.equal((await f.send(bot)).type, 4);
+  assert.match(await f.act(assignment("배정", "다른팀")), /완료/);
+  assert.equal(f.calls.filter((c) => c.path.includes("/members/")).length, 0);
 });
 
 test("채널 생성 도중 실패한 팀만 재개하고 중복 요청을 무시", async (t) => {
@@ -98,7 +117,6 @@ test("채널 생성 도중 실패한 팀만 재개하고 중복 요청을 무시
   assert.match(partial.error, /403/);
   assert.ok(partial.meeting);
   assert.equal(partial.personal, null);
-  assert.equal(f.boards.size, 0);
   assert.match(await f.act(command("생성", "디자인")), /재시도 1팀/);
   await f.settled();
   const [done] = await f.rows();
@@ -120,7 +138,7 @@ test("기존 역할, 카테고리 및 포럼 보존", async (t) => {
   assert.match(rows[1].error, /동일한 역할/);
   assert.equal(f.calls.filter((c) => c.method !== "GET" && !c.path.includes("webhooks")).length, 0);
 });
-test("짧은 429는 같은 실행에서 기다린 뒤 재개하고 참여판 분리와 복구 지원", async (t) => {
+test("짧은 429는 같은 실행에서 기다린 뒤 6팀 생성 완료", async (t) => {
   const f = await fixture(t);
   f.faults.set("회의실", 429);
   await f.act(command("일괄", "가,나,다,라,마,바"));
@@ -130,24 +148,14 @@ test("짧은 429는 같은 실행에서 기다린 뒤 재개하고 참여판 분
   assert.ok(attempts[1].at - attempts[0].at >= 20);
   assert.equal(f.roles.length, 7);
   assert.equal(f.channels.length, 32);
-  assert.deepEqual(
-    [...f.boards.values()].map((b) => b.components.length),
-    [5, 1],
+  assert.equal((await f.rows()).filter((r) => r.slot !== null).length, 6);
+  assert.equal(
+    f.calls.some((c) => c.path.startsWith("/channels/")),
+    false,
   );
-  const [first, second] = f.boards.keys();
-  const last = (await f.rows()).find((r) => r.slot === 5);
-  assert.match(await f.act(click(first, last.id)), /현재 참여판/);
-  assert.match(await f.act(click(second, last.id)), /참여했어요/);
-  f.boards.delete(first);
-  await f.act(command("갱신"));
-  await until(async () => f.boards.size === 2 && (await f.idle()));
-  await f.cron();
-  assert.ok(!f.boards.has(first));
-  assert.ok(f.boards.has(second));
-  assert.equal(f.boards.size, 2);
 });
 
-test("중단된 팀의 채널 공개 설정이 바뀌면 참여판 게시 중지", async (t) => {
+test("중단된 팀의 채널 공개 설정이 바뀌면 완료 처리 중지", async (t) => {
   const f = await fixture(t);
   f.faults.set("회의인증", 403);
   await f.act(command("생성", "보안"));
@@ -160,45 +168,29 @@ test("중단된 팀의 채널 공개 설정이 바뀌면 참여판 게시 중지
   const [blocked] = await f.rows();
   assert.match(blocked.error, /접근 권한/);
   assert.equal(blocked.slot, null);
-  assert.equal(f.boards.size, 0);
   assert.equal(chat.permission_overwrites[0].deny, "0");
 });
-test("동시 생성과 중복 이름 요청에도 한 팀만 게시", async (t) => {
+test("동시 생성과 중복 이름 요청에도 한 팀만 생성", async (t) => {
   const f = await fixture(t);
   await Promise.all([f.send(command("생성", "ABC")), f.send(command("생성", "abc"))]);
-  await until(() => f.feedback.length === 2 && f.boards.size === 1);
+  await until(() => f.feedback.length === 2);
   await f.settled();
   assert.equal((await f.rows()).length, 1);
   assert.equal(f.roles.length, 2);
   assert.equal(f.channels.length, 7);
-  assert.equal(f.boards.size, 1);
 });
 
-test("팀 역할의 이름·권한이 달라져도 본인은 탈퇴할 수 있고 재참여는 차단", async (t) => {
+test("팀 역할 정보가 바뀌면 배정을 차단하고 해당 역할의 해제만 허용", async (t) => {
   const f = await fixture(t);
   await f.act(command("생성", "개발"));
   await f.settled();
   const [team] = await f.rows();
-  const [message] = f.boards.keys();
-  const role = f.roles.find((r) => r.id === team.role);
-  await f.act(click(message, team.id));
+  const admin = { ...member, permissions: "8" };
+  assert.match(await f.act(assignment("배정", "개발", admin)), /배정했어요/);
   assert.ok(f.assigned.has(team.role));
-
-  role.name = "개발팀";
-  role.permissions = "8";
-  assert.match(await f.act(click(id(), team.id, "leave")), /현재 참여판/);
-  assert.ok(f.assigned.has(team.role));
-  const before = f.calls.length;
-  assert.match(await f.act(click(message, team.id, "leave")), /탈퇴했어요/);
-  assert.ok(!f.assigned.has(team.role));
-  assert.deepEqual(
-    f.calls
-      .slice(before)
-      .filter((c) => !c.path.startsWith("/webhooks/"))
-      .map((c) => c.method),
-    ["DELETE"],
-  );
-  assert.match(await f.act(click(message, team.id)), /역할이 변경/);
+  f.roles.find((r) => r.id === team.role).permissions = "8";
+  assert.match(await f.act(assignment("해제", "개발")), /해제했어요/);
+  assert.match(await f.act(assignment("배정", "개발")), /역할이 변경/);
   assert.ok(!f.assigned.has(team.role));
 });
 
@@ -206,24 +198,22 @@ test("20팀 생성은 최초 실행과 Cron 두 번에 완료하고 실행별 �
   const f = await fixture(t);
   const names = Array.from({ length: 20 }, (_, i) => "팀" + (i + 1));
   await f.act(command("일괄", names.join(",")));
-  await until(async () => f.boards.size === 2 && (await f.idle()));
+  await until(
+    async () => (await f.rows()).filter((r) => r.slot !== null).length === 7 && (await f.idle()),
+  );
   let start = 0;
-  for (const expected of [7, 14, 20]) {
+  for (const expected of [7, 15, 20]) {
     if (start) await f.cron();
     assert.equal((await f.rows()).filter((r) => r.slot !== null).length, expected);
     const calls = f.calls.slice(start);
     assert.ok(calls.length <= 50);
     assert.equal(calls.filter((c) => c.method === "GET").length, 2);
     assert.equal(
-      calls.filter((c) => c.path.includes("/messages") && !c.path.startsWith("/webhooks/")).length,
-      2,
+      calls.some((c) => c.path.startsWith("/channels/")),
+      false,
     );
     start = f.calls.length;
   }
-  assert.deepEqual(
-    [...f.boards.values()].map((b) => b.components.length),
-    [5, 5, 5, 5],
-  );
   // Cron을 실제 1분 간격보다 빠르게 호출해도 1초 안에 51번째 요청을 보내지 않는다.
   const botCalls = f.calls.filter((c) => !c.path.startsWith("/webhooks/"));
   for (let i = 50; i < botCalls.length; i++) {
@@ -284,7 +274,6 @@ test("전역 429는 다른 경로와 다음 Cron까지 막고 만료 후 동시 
   });
   await f.act(command("일괄", "가,나,다"));
   await until(async () => !!(await f.rows())[1]?.retry_at && (await f.idle()));
-  assert.equal(f.boards.size, 0);
   const count = f.calls.length;
   await f.cron();
   assert.equal(f.calls.length, count);
@@ -294,18 +283,14 @@ test("전역 429는 다른 경로와 다음 Cron까지 막고 만료 후 동시 
     .first();
   assert.ok(global.until_ms >= f.calls.at(-1).at + 600000);
   await f.db.batch(
-    [
-      "UPDATE discord_limits SET until_ms=0",
-      "UPDATE teams SET retry_at=0",
-      "UPDATE panels SET retry_at=0",
-    ].map((sql) => f.db.prepare(sql)),
+    ["UPDATE discord_limits SET until_ms=0", "UPDATE teams SET retry_at=0"].map((sql) =>
+      f.db.prepare(sql),
+    ),
   );
   await Promise.all([f.cron(), f.cron()]);
   await f.settled();
   assert.equal(f.roles.length, 4);
   assert.equal(f.channels.length, 17);
-  assert.equal(f.boards.size, 1);
-  assert.equal([...f.boards.values()][0].components.length, 3);
 });
 
 test("같은 버킷을 쓰는 서로 다른 경로도 한도가 회복되기 전에는 호출하지 않는다", async (t) => {
@@ -325,22 +310,20 @@ test("같은 버킷을 쓰는 서로 다른 경로도 한도가 회복되기 전
   const lastChannel = f.calls.find((c) => c.body?.name === "회의실");
   const nextRole = f.calls.find((c) => c.body?.name === "개발" && c.path.endsWith("/roles"));
   assert.ok(nextRole.at - lastChannel.at >= 80);
-  assert.equal(f.boards.size, 1);
 });
 
-test("긴 경로 제한은 이미 완성된 팀을 게시하고 다음 실행에서 저장한 채널부터 재개", async (t) => {
+test("긴 경로 제한은 다음 실행에서 저장한 채널부터 재개", async (t) => {
   let attempts = 0;
   const f = await fixture(t, ({ body }) => {
     if (body?.name === "개인인증" && ++attempts === 2)
       return { status: 429, headers: { "Retry-After": "500", "X-RateLimit-Scope": "shared" } };
   });
   await f.act(command("일괄", "기획,개발"));
-  await until(async () => f.boards.size === 1 && (await f.idle()));
+  await until(async () => !!(await f.rows())[1]?.retry_at && (await f.idle()));
   const [, partial] = await f.rows();
   assert.ok(partial.meeting);
   assert.equal(partial.personal, null);
   assert.ok(partial.retry_at > Date.now());
-  assert.equal([...f.boards.values()][0].components.length, 1);
   await f.db.batch([
     f.db.prepare("UPDATE teams SET retry_at=0"),
     f.db.prepare("UPDATE discord_limits SET until_ms=0"),
@@ -350,13 +333,12 @@ test("긴 경로 제한은 이미 완성된 팀을 게시하고 다음 실행에
   const [, done] = await f.rows();
   assert.equal(done.meeting, partial.meeting);
   assert.equal(f.channels.length, 12);
-  assert.equal([...f.boards.values()][0].components.length, 2);
 });
 
 test("오래 걸린 마지막 요청은 응답이 온 뒤 1초까지 전역 한도에 포함", async (t) => {
   let responded = 0;
   const f = await fixture(t, async ({ path, method }) => {
-    if (method === "POST" && path.endsWith("/messages")) {
+    if (method === "POST" && path.endsWith("/channels")) {
       await sleep(80);
       responded = Date.now();
     }
@@ -401,7 +383,6 @@ for (const [field, target] of [
     assert.equal(pending.role, null);
     assert.equal(f.calls.at(-1).body.name, target);
     assert.ok(f.calls.at(-1).path.endsWith(field === "role" ? "/roles" : "/channels"));
-    assert.equal(f.boards.size, 0);
 
     await f.db.prepare("DROP TRIGGER fail_limit").run();
     await f.cron();
@@ -411,30 +392,5 @@ for (const [field, target] of [
     assert.deepEqual([done.slot, next.slot], [0, 1]);
     assert.equal(f.roles.length, 3);
     assert.equal(f.channels.length, 12);
-    assert.equal(f.boards.size, 1);
   });
 }
-
-test("참여판 생성 후 전역 한도 기록이 실패해도 메시지 ID를 보존한다", async (t) => {
-  const f = await fixture(t, async ({ method, path }) => {
-    if (method === "POST" && path.endsWith("/messages")) {
-      await f.db
-        .prepare(
-          `
-        CREATE TRIGGER fail_window BEFORE UPDATE ON discord_window
-        BEGIN SELECT RAISE(ABORT, 'simulated window update failure'); END
-      `,
-        )
-        .run();
-    }
-  });
-  await f.act(command("생성", "기획"));
-  await until(async () => f.boards.size === 1 && (await f.idle()));
-  const panel = await f.db.prepare("SELECT message, dirty, error FROM panels").first();
-  assert.equal(panel.message, [...f.boards.keys()][0]);
-  assert.equal(panel.dirty, 0);
-  assert.equal(panel.error, null);
-  await f.db.prepare("DROP TRIGGER fail_window").run();
-  await f.cron();
-  assert.equal(f.boards.size, 1);
-});

@@ -7,7 +7,6 @@ export interface Env {
   DISCORD_BOT_TOKEN: string;
   GUILD_ID: string;
   STAFF_ROLE_ID: string;
-  PANEL_CHANNEL_ID: string;
 }
 
 export interface Interaction {
@@ -16,17 +15,18 @@ export interface Interaction {
   type: number;
   token: string;
   guild_id?: string;
-  channel_id?: string;
   member?: {
     permissions?: string;
     roles: string[];
     user: { id: string; bot?: boolean };
   };
-  message?: { id: string };
   data?: {
     name?: string;
-    custom_id?: string;
-    options?: { name: string; options?: { name: string; value: string }[] }[];
+    resolved?: {
+      users?: Record<string, { id: string; bot?: boolean }>;
+      members?: Record<string, { roles: string[] }>;
+    };
+    options?: { name: string; options?: { name: string; type?: number; value: string }[] }[];
   };
 }
 
